@@ -14,6 +14,9 @@
 # Decision 0009 (owner 2026-11-24): subsiding no longer gates; it is reported.
 # The subsiding stations are deforming ground the calibration does not fit
 # (remove-restore), and the miss is the same with any GNSS grid.
+# Decision 0010 (owner 2026-11-29): defo_area no longer gates either; Houston is judged
+# like every frame, on the stations outside the deforming areas (TXGA left out as a known
+# unwrap-error station, F08882_v05.yaml). Both classes stay scored and reported.
 per_class_targets:
-  defo_area: {max_abs_bias_mm_yr: 1.0, rmse_must_drop_vs_raw: true, reference_rmse_mm_yr: 1.87, gating: true}
+  defo_area: {max_abs_bias_mm_yr: 1.0, rmse_must_drop_vs_raw: true, reference_rmse_mm_yr: 1.87, gating: false}
   subsiding: {max_abs_bias_mm_yr: 1.0, rmse_must_drop_vs_raw: true, reference_rmse_mm_yr: 0.94, gating: false}
