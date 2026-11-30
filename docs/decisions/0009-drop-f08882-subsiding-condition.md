@@ -1,6 +1,7 @@
 # 0009. Houston's subsiding stations are reported, not gated
 
-- **Status:** accepted (owner, 2026-11-24). Ends the F08882 waivers of
+- **Status:** accepted (owner, 2026-11-24); extended to `defo_area` by
+  [decision 0010](0010-f08882-outside-the-areas.md). Ends the F08882 waivers of
   [decision 0006](0006-f08882-subsiding-waiver.md) and
   [decision 0007](0007-v058-benchmark-failures.md) for this condition.
 - **Changes:** `configs/benchmark/gate_F08882.yaml`: `subsiding` gets

@@ -298,10 +298,13 @@ class TestGate:
 
         path = Path(__file__).parents[1] / "configs" / "benchmark" / "gate_F08882.yaml"
         g = load_gate(path)
-        # decision 0009: defo_area gates, subsiding is reported only
-        assert g.per_class_targets["defo_area"].gating
-        assert not g.per_class_targets["subsiding"].gating
+        # decisions 0009 + 0010: both classes are reported, neither gates
+        assert not any(t.gating for t in g.per_class_targets.values())
         assert all(t.rmse_must_drop_vs_raw for t in g.per_class_targets.values())
+        import yaml
+
+        frame = yaml.safe_load((path.parent / "F08882_v05.yaml").read_text())["frame"]
+        assert "TXGA" in frame["exclude_stations"]  # decision 0010
         assert all(t.max_rmse_mm_yr is None for t in g.per_class_targets.values())
         assert all(t.reference_rmse_mm_yr for t in g.per_class_targets.values())
         assert {"defo_area", "subsiding"} <= set(g.per_class_targets)

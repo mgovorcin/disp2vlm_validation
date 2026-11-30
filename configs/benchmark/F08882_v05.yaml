@@ -7,7 +7,7 @@ frame:
   los_file: $SRC/cal-disp/test_golden/input_data/static_input/OPERA_L3_DISP-S1-STATIC_F08882_20140403_S1A_v1.0_line_of_sight_enu.tif
   cache_dir: $E2E_ROOT/cache_F08882
   ref_pixel: [3054, 6260]
-  exclude_stations: [UH01]
+  exclude_stations: [UH01, TXGA]  # TXGA: unwrap errors on Galveston Island (decision 0010)
 candidate_dir: $E2E_ROOT/runs/F08882-v05-loclin/products
 baseline_dir: $E2E_ROOT/runs/7085ec9-notropo/validation
 out_dir: $E2E_ROOT/t38/runs/F08882/v05-loclin
