@@ -225,13 +225,41 @@ class VelocityFit:
     Buffers are preallocated and updated in place: fresh full-frame
     temporaries every epoch cost more in page faults than the arithmetic.
     The sums of closed segments are allocated at the first gap only.
+
+    `steps` adds one Heaviside column ``H(t - t_k)`` per event (a coseismic
+    step at decimal year ``t_k``), for the pixels of its footprint mask
+    (``None``: every pixel). ``H`` is 0 or 1, so each step needs only its
+    count, ``sum t`` and ``sum y`` after ``t_k`` (and the count within the open
+    segment); the product of two steps is the count after the later one. The
+    rate and the steps are then solved per pixel, grouped by which steps
+    apply. A step with fewer than `min_step_epochs` valid epochs on either side
+    is dropped for that pixel (it cannot be told from an intercept).
     """
 
     def __init__(
-        self, shape: tuple[int, int], t0: float, gap_days: float = GAP_DAYS
+        self,
+        shape: tuple[int, int],
+        t0: float,
+        gap_days: float = GAP_DAYS,
+        steps: Sequence[tuple[float, np.ndarray | None]] = (),
+        min_step_epochs: int = 2,
     ) -> None:
         self.t0 = t0
         self.gap = gap_days / DAYS_PER_YEAR
+        self.step_t = [float(ts) - t0 for ts, _ in steps]
+        self.step_mask = [m for _, m in steps]
+        self.min_step_epochs = min_step_epochs
+        k = len(self.step_t)
+        # per step: valid epochs after t_k (whole stack, open segment),
+        # and sum t, sum y after t_k
+        self.hn, self.hn_seg, self.ht, self.hy = (
+            [np.zeros(shape) for _ in range(k)] for _ in range(4)
+        )
+        # closed segments, per step: sum(st*hn/n), sum(hn*sy/n);
+        # per pair of steps: sum(hn_j*hn_l/n)
+        self.c_th: list[np.ndarray] | None = None
+        self.c_hy: list[np.ndarray] | None = None
+        self.c_hh: dict[tuple[int, int], np.ndarray] | None = None
         # open segment: n, st, sy; whole stack: st2, sty
         self.n, self.st, self.st2, self.sy, self.sty = (
             np.zeros(shape) for _ in range(5)
@@ -287,6 +315,12 @@ class VelocityFit:
         np.add(self.sy, self.cum, out=self.sy, where=self.ok)
         np.multiply(self.cum, tt, out=self.tmp)
         np.add(self.sty, self.tmp, out=self.sty, where=self.ok)
+        for j, ts in enumerate(self.step_t):
+            if tt >= ts:
+                np.add(self.hn[j], 1.0, out=self.hn[j], where=self.ok)
+                np.add(self.hn_seg[j], 1.0, out=self.hn_seg[j], where=self.ok)
+                np.add(self.ht[j], tt, out=self.ht[j], where=self.ok)
+                np.add(self.hy[j], self.cum, out=self.hy[j], where=self.ok)
         self.last_t = t
         return self.cum
 
@@ -305,17 +339,42 @@ class VelocityFit:
         xx, xy = self._centring()
         self.cxx += xx
         self.cxy += xy
+        if self.step_t:
+            k = len(self.step_t)
+            if self.c_th is None:
+                self.c_th = [np.zeros_like(self.n) for _ in range(k)]
+                self.c_hy = [np.zeros_like(self.n) for _ in range(k)]
+                self.c_hh = {
+                    (j, m): np.zeros_like(self.n) for j in range(k) for m in range(j, k)
+                }
+            inv = self._inv_n()
+            assert self.c_hy is not None and self.c_hh is not None
+            for j in range(k):
+                self.c_th[j] += self.st * self.hn_seg[j] * inv
+                self.c_hy[j] += self.hn_seg[j] * self.sy * inv
+                for m in range(j, k):
+                    self.c_hh[(j, m)] += self.hn_seg[j] * self.hn_seg[m] * inv
+            for a in self.hn_seg:
+                a.fill(0.0)
         self.n_closed += self.n
         for a in (self.n, self.st, self.sy):
             a.fill(0.0)
         self.segments += 1
 
+    def _inv_n(self) -> np.ndarray:
+        """``1/n`` of the open segment (0 where it is empty)."""
+        has = self.n > 0
+        return np.divide(1.0, self.n, out=np.zeros_like(self.n), where=has)
+
     def velocity_mm_yr(self, min_epochs: int = 5) -> np.ndarray:
         """OLS slope in mm/yr, with one intercept per segment.
 
         NaN with fewer than `min_epochs` valid epochs or no spread in time
-        within the segments.
+        within the segments. With `steps`, the slope is fitted jointly with
+        the steps (`steps_mm`).
         """
+        if self.step_t:
+            return self._solve(min_epochs)[0]
         xx, xy = self._centring()
         n = self.n
         if self.cxx is not None:
@@ -327,3 +386,82 @@ class VelocityFit:
         v = np.full(self.n.shape, np.nan)
         v[good] = (self.sty[good] - xy[good]) / den[good]
         return (v * 1000.0).astype(np.float32)
+
+    def steps_mm(self, min_epochs: int = 5) -> np.ndarray:
+        """Fitted steps in mm, ``(n_steps, *shape)``; NaN where one does not apply."""
+        if not self.step_t:
+            return np.full((0, *self.n.shape), np.nan, dtype=np.float32)
+        return self._solve(min_epochs)[1]
+
+    def _solve(
+        self, min_epochs: int, chunk: int = 1_000_000
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Slope (mm/yr) and steps (mm), with the segment intercepts eliminated.
+
+        Every sum is centred within its segment (``sum a*b - sum_seg Sa*Sb/n``),
+        which removes one intercept per segment; the remaining normal
+        equations in (slope, active steps) are solved per pixel.
+        """
+        k = len(self.step_t)
+        inv = self._inv_n()
+        n_tot = self.n + (self.n_closed if self.n_closed is not None else 0.0)
+        cxx = self.cxx if self.cxx is not None else 0.0
+        cxy = self.cxy if self.cxy is not None else 0.0
+        sxx = self.st2 - (self.st * self.st * inv + cxx)
+        sxy = self.sty - (self.st * self.sy * inv + cxy)
+
+        def shh(j: int, m: int) -> np.ndarray:
+            later = j if self.step_t[j] >= self.step_t[m] else m
+            c = self.c_hh[(min(j, m), max(j, m))] if self.c_hh is not None else 0.0
+            return self.hn[later] - (self.hn_seg[j] * self.hn_seg[m] * inv + c)
+
+        sth, shy, active = [], [], []
+        for j in range(k):
+            c_th = self.c_th[j] if self.c_th is not None else 0.0
+            c_hy = self.c_hy[j] if self.c_hy is not None else 0.0
+            sth.append(self.ht[j] - (self.st * self.hn_seg[j] * inv + c_th))
+            shy.append(self.hy[j] - (self.hn_seg[j] * self.sy * inv + c_hy))
+            ok = (self.hn[j] >= self.min_step_epochs) & (
+                n_tot - self.hn[j] >= self.min_step_epochs
+            )
+            # within-segment variance of H: ~0 when the step falls in a gap that
+            # no pair bridges (each segment on one side: H is its intercept)
+            ok &= shh(j, j) >= 0.9
+            if self.step_mask[j] is not None:
+                ok &= np.asarray(self.step_mask[j], dtype=bool)
+            active.append(ok)
+
+        good = (n_tot >= min_epochs) & (sxx > 1e-10)
+        code = np.zeros(self.n.shape, dtype=np.int64)
+        for j, a in enumerate(active):
+            code |= (a & good).astype(np.int64) << j
+        v = np.full(self.n.shape, np.nan)
+        st = np.full((k, *self.n.shape), np.nan)
+        cols = {}
+        for c in np.unique(code[good]):
+            js = [j for j in range(k) if (int(c) >> j) & 1]
+            idx_all = np.flatnonzero(good & (code == c))
+            for lo in range(0, idx_all.size, chunk):
+                idx = idx_all[lo : lo + chunk]
+                p = 1 + len(js)
+                a = np.empty((idx.size, p, p))
+                b = np.empty((idx.size, p))
+                a[:, 0, 0] = sxx.flat[idx]
+                b[:, 0] = sxy.flat[idx]
+                for q, j in enumerate(js, start=1):
+                    a[:, 0, q] = a[:, q, 0] = sth[j].flat[idx]
+                    b[:, q] = shy[j].flat[idx]
+                    for r, m in enumerate(js, start=1):
+                        if r >= q:
+                            key = (j, m)
+                            if key not in cols:
+                                cols[key] = shh(j, m)
+                            a[:, q, r] = a[:, r, q] = cols[key].flat[idx]
+                try:
+                    x = np.linalg.solve(a, b[..., None])[..., 0]
+                except np.linalg.LinAlgError:
+                    x = (np.linalg.pinv(a) @ b[..., None])[..., 0]
+                v.flat[idx] = x[:, 0]
+                for q, j in enumerate(js, start=1):
+                    st[j].flat[idx] = x[:, q]
+        return (v * 1000.0).astype(np.float32), (st * 1000.0).astype(np.float32)

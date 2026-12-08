@@ -103,3 +103,134 @@ def test_explicit_ref_t_and_one_epoch_segment():
 
 def test_too_few_epochs_is_nan():
     assert np.isnan(VelocityFit(SHAPE, 0.0).velocity_mm_yr(min_epochs=5)).all()
+
+
+# --- coseismic steps -------------------------------------------------------
+
+
+def series(t, step_t=None, step=0.1, rate=RATE, noise=0.0, rng=None):
+    """``(ref, sec, disp)`` of one chained block per year, 12 epochs each, with a
+    `step` (m) at decimal year `step_t`; displacement is relative to each block's
+    first reference date, as DISP products are."""
+    out = []
+    t = np.asarray(t, float)
+    base = datetime(2000, 1, 1)
+    to_dt = lambda x: base + timedelta(days=(x - 2000.0) * 365.25)  # noqa: E731
+    truth = rate * (t - t[0]) + (0.0 if step_t is None else step * (t >= step_t))
+    ref_i = 0
+    for i in range(1, len(t)):
+        if (i - 1) % 12 == 0:
+            ref_i = i - 1
+        d = np.full(SHAPE, truth[i] - truth[ref_i])
+        if rng is not None:
+            d = d + rng.normal(0.0, noise, SHAPE)
+        out.append((to_dt(t[ref_i]), to_dt(t[i]), d))
+    return out
+
+
+def run_t(ep, t0, steps=(), mask=None):
+    fit = VelocityFit(SHAPE, t0, steps=steps)
+    mask = np.ones(SHAPE, bool) if mask is None else mask
+    for ref, sec, d in ep:
+        fit.add(ref, decimal_year(sec), d, mask)
+    return fit
+
+
+T = 2016.5 + np.arange(0, 120) / 12.0  # 10 years, monthly
+EQ = 2021.69
+
+
+def test_step_is_fitted_and_removed_from_the_rate():
+    ep = series(T, step_t=EQ, step=0.10)
+    t0 = T[1:].mean()
+    plain = run_t(ep, t0)
+    assert (plain.velocity_mm_yr() > 30.0).all()  # the step aliases into the rate
+    fit = run_t(ep, t0, steps=[(EQ, None)])
+    np.testing.assert_allclose(fit.velocity_mm_yr(), 20.0, rtol=1e-4)
+    np.testing.assert_allclose(fit.steps_mm()[0], 100.0, rtol=1e-4)
+
+
+def test_step_applies_only_inside_its_footprint():
+    ep = series(T, step_t=EQ, step=0.10)
+    inside = np.zeros(SHAPE, bool)
+    inside[:, :2] = True
+    ep = [
+        (
+            r,
+            s,
+            np.where(
+                inside,
+                d,
+                d - (0.10 * ((decimal_year(s) >= EQ) & (decimal_year(r) < EQ))),
+            ),
+        )
+        for r, s, d in ep
+    ]  # outside the footprint: no step at all
+    fit = run_t(ep, T[1:].mean(), steps=[(EQ, inside)])
+    np.testing.assert_allclose(fit.velocity_mm_yr(), 20.0, rtol=1e-4)
+    st = fit.steps_mm()[0]
+    np.testing.assert_allclose(st[inside], 100.0, rtol=1e-4)
+    assert np.isnan(st[~inside]).all()
+
+
+def test_step_without_data_on_one_side_is_dropped():
+    ep = series(T)
+    fit = run_t(ep, T[1:].mean(), steps=[(2030.0, None), (2010.0, None)])
+    np.testing.assert_allclose(fit.velocity_mm_yr(), 20.0, rtol=1e-5)
+    assert np.isnan(fit.steps_mm()).all()
+
+
+def test_no_steps_is_the_plain_fit():
+    rng = np.random.default_rng(3)
+    ep = series(T, rng=rng, noise=0.003)
+    t0 = T[1:].mean()
+    np.testing.assert_array_equal(
+        run_t(ep, t0).velocity_mm_yr(), run_t(ep, t0, steps=[]).velocity_mm_yr()
+    )
+
+
+def test_two_steps_with_a_gap_and_nans_match_least_squares():
+    rng = np.random.default_rng(4)
+    a = np.arange(0, 36) / 12.0 + 2016.5  # 3 years
+    b = np.arange(0, 60) / 12.0 + 2021.0  # gap of ~1.6 yr no pair bridges, then 5 years
+    e1, e2 = 2018.2, 2023.4
+    ep = series(a, step_t=e1, step=0.05, rng=rng, noise=0.003) + series(
+        b, step_t=e2, step=-0.08, rng=rng, noise=0.003
+    )
+    ep[7][2][0, 0] = np.nan
+    t = np.array([decimal_year(s) for _, s, _ in ep])
+    t0 = t.mean()
+    fit = run_t(ep, t0, steps=[(e1, None), (e2, None)])
+    assert fit.segments == 2
+    got_v, got_s = fit.velocity_mm_yr(), fit.steps_mm()
+    seg = np.array([0] * (len(a) - 1) + [1] * (len(b) - 1))
+    for i, j in np.ndindex(SHAPE):
+        cum, off, last = [], 0.0, None
+        for ref, _, d in ep:
+            if last is not None and ref != last[0]:
+                off = last[1]
+            cum.append(off + d[i, j])
+            last = (ref, cum[-1] if np.isfinite(cum[-1]) else off)
+        y = np.array(cum)
+        ok = np.isfinite(y)
+        g = np.column_stack([t - t0, seg == 0, seg == 1, t >= e1, t >= e2]).astype(
+            float
+        )[ok]
+        m = np.linalg.lstsq(g, y[ok], rcond=None)[0]
+        np.testing.assert_allclose(got_v[i, j], m[0] * 1000, rtol=1e-4, atol=1e-3)
+        np.testing.assert_allclose(got_s[0][i, j], m[3] * 1000, rtol=1e-4, atol=1e-3)
+        np.testing.assert_allclose(got_s[1][i, j], m[4] * 1000, rtol=1e-4, atol=1e-3)
+
+
+def test_step_inside_a_gap_is_dropped_not_solved():
+    """A step in a gap no pair bridges is the gap's own intercept: no estimate."""
+    a = np.arange(0, 36) / 12.0 + 2016.5
+    b = np.arange(0, 48) / 12.0 + 2021.0
+    ep = series(a) + series(b)
+    t0 = np.mean([decimal_year(s) for _, s, _ in ep])
+    fit = run_t(ep, t0, steps=[(2020.0, None)])  # between the two segments
+    assert fit.segments == 2
+    np.testing.assert_allclose(
+        fit.velocity_mm_yr(), run_t(ep, t0).velocity_mm_yr(), rtol=1e-5
+    )
+    assert np.isnan(fit.steps_mm()).all()
