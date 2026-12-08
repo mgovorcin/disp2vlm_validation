@@ -208,6 +208,33 @@ def stream_epochs(
             yield e, res
 
 
+def _solve_normal(
+    idx: np.ndarray,
+    js: list[int],
+    *,
+    sxx: np.ndarray,
+    sxy: np.ndarray,
+    sth: list[np.ndarray],
+    shy: list[np.ndarray],
+    shh: dict[tuple[int, int], np.ndarray],
+) -> np.ndarray:
+    """Solve the normal equations in (slope, steps `js`) at pixels `idx`."""
+    p = 1 + len(js)
+    a = np.empty((idx.size, p, p))
+    b = np.empty((idx.size, p))
+    a[:, 0, 0] = sxx[idx]
+    b[:, 0] = sxy[idx]
+    for q, j in enumerate(js, start=1):
+        a[:, 0, q] = a[:, q, 0] = sth[j][idx]
+        b[:, q] = shy[j][idx]
+        for r, m in enumerate(js[q - 1 :], start=q):
+            a[:, q, r] = a[:, r, q] = shh[(j, m)][idx]
+    try:
+        return np.linalg.solve(a, b[..., None])[..., 0]
+    except np.linalg.LinAlgError:
+        return (np.linalg.pinv(a) @ b[..., None])[..., 0]
+
+
 class VelocityFit:
     """Streaming per-pixel OLS of chained cumulative displacement against time.
 
@@ -234,6 +261,11 @@ class VelocityFit:
     rate and the steps are then solved per pixel, grouped by which steps
     apply. A step with fewer than `min_step_epochs` valid epochs on either side
     is dropped for that pixel (it cannot be told from an intercept).
+
+    The step sums are kept only on the union of the footprint masks (every
+    pixel when any mask is ``None``), so a step costs memory in proportion to
+    its footprint, not to the frame; pixels outside every footprint get the
+    plain slope.
     """
 
     def __init__(
@@ -247,13 +279,25 @@ class VelocityFit:
         self.t0 = t0
         self.gap = gap_days / DAYS_PER_YEAR
         self.step_t = [float(ts) - t0 for ts, _ in steps]
-        self.step_mask = [m for _, m in steps]
         self.min_step_epochs = min_step_epochs
         k = len(self.step_t)
-        # per step: valid epochs after t_k (whole stack, open segment),
-        # and sum t, sum y after t_k
+        masks = [m for _, m in steps]
+        # flat indices of the pixels any step applies to (None: every pixel)
+        self.u: np.ndarray | None = None
+        if k and all(m is not None for m in masks):
+            union = np.zeros(shape, dtype=bool)
+            for m in masks:
+                union |= np.asarray(m, dtype=bool)
+            self.u = np.flatnonzero(union)
+        size_u = int(np.prod(shape)) if self.u is None else self.u.size
+        # each step's mask on those pixels (None: all of them)
+        self.step_mask = [
+            None if m is None else self._u(np.asarray(m, dtype=bool)) for m in masks
+        ]
+        # per step, on those pixels: valid epochs after t_k (whole stack, open
+        # segment), and sum t, sum y after t_k
         self.hn, self.hn_seg, self.ht, self.hy = (
-            [np.zeros(shape) for _ in range(k)] for _ in range(4)
+            [np.zeros(size_u) for _ in range(k)] for _ in range(4)
         )
         # closed segments, per step: sum(st*hn/n), sum(hn*sy/n);
         # per pair of steps: sum(hn_j*hn_l/n)
@@ -272,6 +316,12 @@ class VelocityFit:
         self.last_t: float | None = None
         self.segments = 0
         self.gaps: list[tuple[float, float]] = []
+        self.epochs = 0
+        # the last joint solve, keyed (min_epochs, epochs): velocity_mm_yr and
+        # steps_mm both read it
+        self._solved: tuple[tuple[int, int], tuple[np.ndarray, np.ndarray]] | None = (
+            None
+        )
 
     def add(
         self,
@@ -315,14 +365,22 @@ class VelocityFit:
         np.add(self.sy, self.cum, out=self.sy, where=self.ok)
         np.multiply(self.cum, tt, out=self.tmp)
         np.add(self.sty, self.tmp, out=self.sty, where=self.ok)
-        for j, ts in enumerate(self.step_t):
-            if tt >= ts:
-                np.add(self.hn[j], 1.0, out=self.hn[j], where=self.ok)
-                np.add(self.hn_seg[j], 1.0, out=self.hn_seg[j], where=self.ok)
-                np.add(self.ht[j], tt, out=self.ht[j], where=self.ok)
-                np.add(self.hy[j], self.cum, out=self.hy[j], where=self.ok)
+        if any(tt >= ts for ts in self.step_t):
+            ok, cum = self._u(self.ok), self._u(self.cum)
+            for j, ts in enumerate(self.step_t):
+                if tt >= ts:
+                    np.add(self.hn[j], 1.0, out=self.hn[j], where=ok)
+                    np.add(self.hn_seg[j], 1.0, out=self.hn_seg[j], where=ok)
+                    np.add(self.ht[j], tt, out=self.ht[j], where=ok)
+                    np.add(self.hy[j], cum, out=self.hy[j], where=ok)
         self.last_t = t
+        self.epochs += 1
         return self.cum
+
+    def _u(self, a: np.ndarray) -> np.ndarray:
+        """Return `a` on the step pixels, flat (a view when steps cover every pixel)."""
+        flat = a.reshape(-1)
+        return flat if self.u is None else flat[self.u]
 
     def _centring(self) -> tuple[np.ndarray, np.ndarray]:
         """``st^2/n`` and ``st*sy/n`` of the open segment (0 where it is empty)."""
@@ -342,16 +400,19 @@ class VelocityFit:
         if self.step_t:
             k = len(self.step_t)
             if self.c_th is None:
-                self.c_th = [np.zeros_like(self.n) for _ in range(k)]
-                self.c_hy = [np.zeros_like(self.n) for _ in range(k)]
+                self.c_th = [np.zeros_like(self.hn[0]) for _ in range(k)]
+                self.c_hy = [np.zeros_like(self.hn[0]) for _ in range(k)]
                 self.c_hh = {
-                    (j, m): np.zeros_like(self.n) for j in range(k) for m in range(j, k)
+                    (j, m): np.zeros_like(self.hn[0])
+                    for j in range(k)
+                    for m in range(j, k)
                 }
-            inv = self._inv_n()
+            inv = self._u(self._inv_n())
+            st, sy = self._u(self.st), self._u(self.sy)
             assert self.c_hy is not None and self.c_hh is not None
             for j in range(k):
-                self.c_th[j] += self.st * self.hn_seg[j] * inv
-                self.c_hy[j] += self.hn_seg[j] * self.sy * inv
+                self.c_th[j] += st * self.hn_seg[j] * inv
+                self.c_hy[j] += self.hn_seg[j] * sy * inv
                 for m in range(j, k):
                     self.c_hh[(j, m)] += self.hn_seg[j] * self.hn_seg[m] * inv
             for a in self.hn_seg:
@@ -366,14 +427,17 @@ class VelocityFit:
         has = self.n > 0
         return np.divide(1.0, self.n, out=np.zeros_like(self.n), where=has)
 
-    def velocity_mm_yr(self, min_epochs: int = 5) -> np.ndarray:
+    def velocity_mm_yr(
+        self, min_epochs: int = 5, with_steps: bool = True
+    ) -> np.ndarray:
         """OLS slope in mm/yr, with one intercept per segment.
 
         NaN with fewer than `min_epochs` valid epochs or no spread in time
         within the segments. With `steps`, the slope is fitted jointly with
-        the steps (`steps_mm`).
+        the steps (`steps_mm`); ``with_steps=False`` gives the slope without
+        them, the same as a fit made without `steps`, from the same sums.
         """
-        if self.step_t:
+        if self.step_t and with_steps:
             return self._solve(min_epochs)[0]
         xx, xy = self._centring()
         n = self.n
@@ -393,7 +457,14 @@ class VelocityFit:
             return np.full((0, *self.n.shape), np.nan, dtype=np.float32)
         return self._solve(min_epochs)[1]
 
-    def _solve(
+    def _solve(self, min_epochs: int) -> tuple[np.ndarray, np.ndarray]:
+        """`_solve_steps`, once per `min_epochs` and set of epochs."""
+        key = (min_epochs, self.epochs)
+        if self._solved is None or self._solved[0] != key:
+            self._solved = (key, self._solve_steps(min_epochs))
+        return self._solved[1]
+
+    def _solve_steps(
         self, min_epochs: int, chunk: int = 1_000_000
     ) -> tuple[np.ndarray, np.ndarray]:
         """Slope (mm/yr) and steps (mm), with the segment intercepts eliminated.
@@ -409,6 +480,17 @@ class VelocityFit:
         cxy = self.cxy if self.cxy is not None else 0.0
         sxx = self.st2 - (self.st * self.st * inv + cxx)
         sxy = self.sty - (self.st * self.sy * inv + cxy)
+        good = (n_tot >= min_epochs) & (sxx > 1e-10)
+        # the plain slope; overwritten below where a step applies
+        v = np.full(self.n.shape, np.nan)
+        v[good] = sxy[good] / sxx[good]
+        steps = np.full((k, *self.n.shape), np.nan, dtype=np.float32)
+        del cxx, cxy
+
+        # everything below is on the step pixels only (flat)
+        u = self.u if self.u is not None else np.arange(self.n.size)
+        inv, n_tot, st, sy = (self._u(a) for a in (inv, n_tot, self.st, self.sy))
+        sxx, sxy, good = self._u(sxx), self._u(sxy), self._u(good)
 
         def shh(j: int, m: int) -> np.ndarray:
             later = j if self.step_t[j] >= self.step_t[m] else m
@@ -419,8 +501,8 @@ class VelocityFit:
         for j in range(k):
             c_th = self.c_th[j] if self.c_th is not None else 0.0
             c_hy = self.c_hy[j] if self.c_hy is not None else 0.0
-            sth.append(self.ht[j] - (self.st * self.hn_seg[j] * inv + c_th))
-            shy.append(self.hy[j] - (self.hn_seg[j] * self.sy * inv + c_hy))
+            sth.append(self.ht[j] - (st * self.hn_seg[j] * inv + c_th))
+            shy.append(self.hy[j] - (self.hn_seg[j] * sy * inv + c_hy))
             ok = (self.hn[j] >= self.min_step_epochs) & (
                 n_tot - self.hn[j] >= self.min_step_epochs
             )
@@ -428,40 +510,26 @@ class VelocityFit:
             # no pair bridges (each segment on one side: H is its intercept)
             ok &= shh(j, j) >= 0.9
             if self.step_mask[j] is not None:
-                ok &= np.asarray(self.step_mask[j], dtype=bool)
+                ok &= self.step_mask[j]
             active.append(ok)
 
-        good = (n_tot >= min_epochs) & (sxx > 1e-10)
-        code = np.zeros(self.n.shape, dtype=np.int64)
+        code = np.zeros(u.size, dtype=np.int64)
         for j, a in enumerate(active):
             code |= (a & good).astype(np.int64) << j
-        v = np.full(self.n.shape, np.nan)
-        st = np.full((k, *self.n.shape), np.nan)
         cols = {}
+        v_flat, s_flat = v.reshape(-1), steps.reshape(k, -1)
         for c in np.unique(code[good]):
+            if c == 0:  # no step applies: the plain slope above
+                continue
             js = [j for j in range(k) if (int(c) >> j) & 1]
             idx_all = np.flatnonzero(good & (code == c))
             for lo in range(0, idx_all.size, chunk):
                 idx = idx_all[lo : lo + chunk]
-                p = 1 + len(js)
-                a = np.empty((idx.size, p, p))
-                b = np.empty((idx.size, p))
-                a[:, 0, 0] = sxx.flat[idx]
-                b[:, 0] = sxy.flat[idx]
+                for key in ((j, m) for q, j in enumerate(js) for m in js[q:]):
+                    if key not in cols:
+                        cols[key] = shh(*key)
+                x = _solve_normal(idx, js, sxx=sxx, sxy=sxy, sth=sth, shy=shy, shh=cols)
+                v_flat[u[idx]] = x[:, 0]
                 for q, j in enumerate(js, start=1):
-                    a[:, 0, q] = a[:, q, 0] = sth[j].flat[idx]
-                    b[:, q] = shy[j].flat[idx]
-                    for r, m in enumerate(js, start=1):
-                        if r >= q:
-                            key = (j, m)
-                            if key not in cols:
-                                cols[key] = shh(j, m)
-                            a[:, q, r] = a[:, r, q] = cols[key].flat[idx]
-                try:
-                    x = np.linalg.solve(a, b[..., None])[..., 0]
-                except np.linalg.LinAlgError:
-                    x = (np.linalg.pinv(a) @ b[..., None])[..., 0]
-                v.flat[idx] = x[:, 0]
-                for q, j in enumerate(js, start=1):
-                    st[j].flat[idx] = x[:, q]
-        return (v * 1000.0).astype(np.float32), (st * 1000.0).astype(np.float32)
+                    s_flat[j, u[idx]] = x[:, q] * 1000.0
+        return (v * 1000.0).astype(np.float32), steps

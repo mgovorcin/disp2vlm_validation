@@ -234,3 +234,90 @@ def test_step_inside_a_gap_is_dropped_not_solved():
         fit.velocity_mm_yr(), run_t(ep, t0).velocity_mm_yr(), rtol=1e-5
     )
     assert np.isnan(fit.steps_mm()).all()
+
+
+def test_steps_are_stored_on_their_footprints_only():
+    """Two overlapping partial footprints, a gap and NaNs: each pixel matches a
+    least-squares fit with the steps whose footprint holds it, pixels outside
+    every footprint keep the plain slope, and the step sums are only as large
+    as the union of the footprints."""
+    rng = np.random.default_rng(5)
+    a = np.arange(0, 36) / 12.0 + 2016.5
+    b = np.arange(0, 60) / 12.0 + 2021.0  # gap no pair bridges
+    e1, e2 = 2018.2, 2023.4
+    ep = series(a, step_t=e1, step=0.05, rng=rng, noise=0.003) + series(
+        b, step_t=e2, step=-0.08, rng=rng, noise=0.003
+    )
+    ep[9][2][1, 2] = np.nan
+    m1 = np.zeros(SHAPE, bool)
+    m1[:, :2] = True
+    m2 = np.zeros(SHAPE, bool)
+    m2[:2, 1:3] = True
+    t = np.array([decimal_year(s) for _, s, _ in ep])
+    t0 = t.mean()
+    fit = run_t(ep, t0, steps=[(e1, m1), (e2, m2)])
+    union = m1 | m2
+    assert fit.hn[0].size == fit.hy[1].size == union.sum() < m1.size
+    assert fit.c_hh is not None and fit.c_hh[(0, 1)].size == union.sum()
+    got_v, got_s = fit.velocity_mm_yr(), fit.steps_mm()
+    plain = run_t(ep, t0).velocity_mm_yr()
+    np.testing.assert_array_equal(got_v[~union], plain[~union])
+    seg = np.array([0] * (len(a) - 1) + [1] * (len(b) - 1))
+    for i, j in np.ndindex(SHAPE):
+        cum, off, last = [], 0.0, None
+        for ref, _, d in ep:
+            if last is not None and ref != last[0]:
+                off = last[1]
+            cum.append(off + d[i, j])
+            last = (ref, cum[-1] if np.isfinite(cum[-1]) else off)
+        y = np.array(cum)
+        ok = np.isfinite(y)
+        cols = [t - t0, seg == 0, seg == 1]
+        on = [m1[i, j], m2[i, j]]
+        cols += [t >= e for e, o in zip((e1, e2), on, strict=True) if o]
+        m = np.linalg.lstsq(np.column_stack(cols).astype(float)[ok], y[ok], rcond=None)[
+            0
+        ]
+        np.testing.assert_allclose(got_v[i, j], m[0] * 1000, rtol=1e-4, atol=1e-3)
+        q = 3
+        for k, o in enumerate(on):
+            if o:
+                np.testing.assert_allclose(
+                    got_s[k][i, j], m[q] * 1000, rtol=1e-4, atol=1e-3
+                )
+                q += 1
+            else:
+                assert np.isnan(got_s[k][i, j])
+
+
+def test_velocity_and_steps_share_one_solve(monkeypatch):
+    ep = series(T, step_t=EQ, step=0.10)
+    fit = run_t(ep, T[1:].mean(), steps=[(EQ, None)])
+    calls = []
+    real = fit._solve_steps
+    monkeypatch.setattr(fit, "_solve_steps", lambda m: calls.append(m) or real(m))
+    fit.velocity_mm_yr()
+    fit.steps_mm()
+    assert calls == [5]
+    fit.add(
+        *ep[-1][:1], decimal_year(ep[-1][1]) + 0.01, ep[-1][2], np.ones(SHAPE, bool)
+    )
+    fit.velocity_mm_yr()
+    assert calls == [5, 5]  # a new epoch solves again
+
+
+def test_velocity_without_steps_is_the_plain_fit_from_the_same_sums():
+    """The plain rate of a stepped fit is a fit made without steps, exactly."""
+    a = np.arange(0, 36) / 12.0 + 2016.5
+    b = np.arange(0, 60) / 12.0 + 2021.0  # gap: one intercept per segment
+    rng = np.random.default_rng(6)
+    ep = series(a, step_t=2018.2, rng=rng, noise=0.003) + series(
+        b, rng=rng, noise=0.003
+    )
+    t0 = np.mean([decimal_year(s) for _, s, _ in ep])
+    m = np.zeros(SHAPE, bool)
+    m[1:, 1:] = True
+    fit = run_t(ep, t0, steps=[(2018.2, m)])
+    plain = run_t(ep, t0).velocity_mm_yr()
+    np.testing.assert_array_equal(fit.velocity_mm_yr(with_steps=False), plain)
+    assert not np.array_equal(fit.velocity_mm_yr(), plain)
